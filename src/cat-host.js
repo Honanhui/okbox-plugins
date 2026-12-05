@@ -13,7 +13,8 @@ var STATE = {
   sites: [],
   bundleBytes: 0,
   bundleMd5: '',
-  fromCache: false
+  fromCache: false,
+  danmakuCache: {}
 };
 
 /* 网盘登录不再由插件管理：用回订阅源自带的「配置中心」等站点完成网盘登录 */
@@ -540,6 +541,271 @@ async function play(args) {
   }
 }
 
+/* ---------- 弹幕 ----------
+ * 走订阅包里自带的 danmu_api（与 tvbox-list 同一份实现），不依赖 App 的弹幕 API 列表。
+ * 链路：剧名 -> 搜索匹配番剧 -> 取剧集 -> 拉评论，精简成 {p,m} 后内联回传。
+ */
+var DANMAKU_CAP = 3000;
+
+function danmuApiRef() {
+  var server = globalThis.__okboxServer;
+  return (server && server.danmuApi) ? server.danmuApi : null;
+}
+
+/* 从各种「剧名 + 集数 + 站点标签」里洗出真正能搜的剧名 */
+function danmakuKeyword(title) {
+  var t = String(title === undefined || title === null ? '' : title);
+  t = t.replace(/【[^】]*】/g, ' ');
+  t = t.replace(/\[[^\]]*\]/g, ' ');
+  t = t.replace(/from\s*[A-Za-z0-9_]+/gi, ' ');
+  t = t.replace(/[（(]\s*(19|20)\d{2}\s*[)）]/g, ' ');
+  t = t.replace(/第\s*[0-9]{1,4}\s*[集话期回季]/g, ' ');
+  t = t.replace(/[（(][^）)]{0,20}[)）]/g, ' ');
+  t = t.replace(/(先导片|预告片|预告|花絮|特辑|正片|完整版|高清版|超清|蓝光|国语版?|粤语版?|普通话版?|中字版?|未删减版?)/g, ' ');
+  t = t.replace(/[\/\\|·•:：,，;；\-—_]+/g, ' ');
+  t = t.replace(/\s+/g, ' ');
+  return t.trim();
+}
+
+function flattenDanmakuSearch(root) {
+  var out = [];
+  if (!root) return out;
+  if (Object.prototype.toString.call(root) === '[object Array]') return root.slice();
+  for (var key in root) {
+    var group = root[key];
+    var arr = (group && Object.prototype.toString.call(group.data) === '[object Array]') ? group.data
+      : (Object.prototype.toString.call(group) === '[object Array]' ? group : []);
+    for (var i = 0; i < arr.length; i++) out.push(arr[i]);
+  }
+  return out;
+}
+
+function danmakuAnimeName(anime) {
+  return String((anime && (anime.Name || anime.name || anime.animeTitle)) || '');
+}
+
+function danmakuAnimeId(anime) {
+  return String((anime && (anime.Key || anime.Id || anime.id || anime.animeId)) || '');
+}
+
+function danmakuScore(anime, keyword) {
+  var name = danmakuKeyword(danmakuAnimeName(anime));
+  if (name === keyword) return 100;
+  if (name.indexOf(keyword) === 0) return 80;
+  if (name.indexOf(keyword) >= 0) return 60;
+  if (keyword.indexOf(name) >= 0 && name.length >= 2) return 40;
+  return 10;
+}
+
+function danmakuEpisodeNumber(text) {
+  var m = /第\s*([0-9]{1,4})\s*[集话期回]/.exec(String(text || ''));
+  return m ? parseInt(m[1], 10) : -1;
+}
+
+/* 挑集：优先「第 N+1 集」，兜底「第 N 集」，再兜底按索引 */
+function pickDanmakuEpisode(episodes, index) {
+  if (!episodes || episodes.length === 0) return null;
+  var wanted = index + 1;
+  var i;
+  for (i = 0; i < episodes.length; i++) if (danmakuEpisodeNumber(episodes[i].Name) === wanted) return episodes[i];
+  if (index > 0) {
+    for (i = 0; i < episodes.length; i++) if (danmakuEpisodeNumber(episodes[i].Name) === index) return episodes[i];
+  }
+  var at = index < 0 ? 0 : (index >= episodes.length ? episodes.length - 1 : index);
+  return episodes[at];
+}
+
+/* 精简成 App 直接吃的 {p:"秒,模式,颜色", m:"文本"}，按时间排序并按上限均匀抽样 */
+function compactDanmaku(body, cap) {
+  var root = null;
+  try { root = JSON.parse(body); } catch (e) { root = null; }
+  var raw = [];
+  if (root) {
+    if (Object.prototype.toString.call(root) === '[object Array]') raw = root;
+    else if (root.comments) raw = root.comments;
+    else if (root.data) raw = root.data;
+    else if (root.list) raw = root.list;
+  } else {
+    /* XML 兜底：<d p="...">文本</d> */
+    var segs = String(body || '').split('<d ');
+    for (var s = 1; s < segs.length; s++) {
+      var seg = segs[s];
+      var close = seg.indexOf('</d>');
+      if (close < 0) continue;
+      var head = seg.substring(0, close);
+      var ps = head.indexOf('p="');
+      if (ps < 0) continue;
+      var pe = head.indexOf('"', ps + 3);
+      if (pe < 0) continue;
+      var ts = head.indexOf('>', pe);
+      if (ts < 0) continue;
+      raw.push({ p: head.substring(ps + 3, pe), m: head.substring(ts + 1) });
+    }
+  }
+
+  var seen = {};
+  var list = [];
+  for (var i = 0; i < raw.length; i++) {
+    var item = raw[i] || {};
+    var text = String(item.m || item.text || item.content || '');
+    if (text.trim().length === 0) continue;
+    var p = String(item.p || '');
+    var sec = 0;
+    var mode = 1;
+    var color = 16777215;
+    if (p.length > 0) {
+      var parts = p.split(',');
+      var s0 = parseFloat(parts[0]);
+      sec = isNaN(s0) ? 0 : s0;
+      var m1 = parseInt(parts[1], 10);
+      if (!isNaN(m1) && m1 >= 1 && m1 <= 5) mode = m1;
+      var c2 = parseInt(parts[2], 10);
+      if (!isNaN(c2) && c2 > 1000) color = c2 & 0xFFFFFF;
+    } else {
+      var t0 = parseFloat(item.time === undefined ? (item.t === undefined ? 0 : item.t) : item.time);
+      sec = isNaN(t0) ? 0 : t0;
+    }
+    if (sec < 0) sec = 0;
+    var pOut = sec.toFixed(2) + ',' + mode + ',' + color;
+    var key = pOut + '|' + text;
+    if (seen[key]) continue;
+    seen[key] = 1;
+    list.push({ s: sec, p: pOut, m: text });
+  }
+  list.sort(function (a, b) { return a.s - b.s; });
+
+  var limit = cap > 0 ? cap : DANMAKU_CAP;
+  var kept = list;
+  if (list.length > limit) {
+    /* 均匀抽样，保证整集都有弹幕，而不是只剩片头 */
+    var step = list.length / limit;
+    kept = [];
+    for (var k = 0; k < limit; k++) kept.push(list[Math.floor(k * step)]);
+  }
+
+  var chunks = [];
+  for (var j = 0; j < kept.length; j++) {
+    chunks.push('{"p":"' + kept[j].p + '","m":' + JSON.stringify(kept[j].m) + '}');
+  }
+  return { inline: '{"comments":[' + chunks.join(',') + ']}', count: kept.length, total: list.length, raw: raw.length };
+}
+
+async function ensureDanmuApi() {
+  await ensureBooted();
+  var dm = danmuApiRef();
+  if (!dm) throw new Error('订阅里没有内置弹幕库');
+  return dm;
+}
+
+/* 弹幕搜索入口：返回可点的番剧候选 */
+async function danmakuSearch(args) {
+  var rawKeyword = String((args && (args.keyword || args.title || args.name)) || '').trim();
+  if (rawKeyword.length === 0) return { ok: false, items: [], error: '缺少搜索关键词' };
+  var keyword = danmakuKeyword(rawKeyword) || rawKeyword;
+  try {
+    var dm = await ensureDanmuApi();
+    var searched = await dm.search(keyword);
+    var flat = flattenDanmakuSearch(searched && searched.result ? searched.result : searched);
+    var scored = [];
+    for (var i = 0; i < flat.length; i++) {
+      var id = danmakuAnimeId(flat[i]);
+      if (id.length === 0) continue;
+      scored.push({ id: id, score: danmakuScore(flat[i], keyword), anime: flat[i] });
+    }
+    scored.sort(function (a, b) { return b.score - a.score; });
+    var items = [];
+    for (var j = 0; j < scored.length && items.length < 40; j++) {
+      var anime = scored[j].anime;
+      var name = danmakuKeyword(danmakuAnimeName(anime));
+      var source = String(anime.source || '');
+      items.push({
+        id: scored[j].id,
+        title: name.length > 0 ? name : danmakuAnimeName(anime),
+        source: source,
+        subtitle: String(anime.TypeName || anime.typeName || '')
+      });
+    }
+    host.log('cat-host: 弹幕搜索 ' + keyword + ' 命中 ' + items.length + ' 个');
+    return { ok: true, keyword: keyword, items: items };
+  } catch (err) {
+    return { ok: false, items: [], keyword: keyword, error: String((err && err.message) || err) };
+  }
+}
+
+/* 弹幕加载入口：剧名 + 集索引 -> 内联 JSON */
+async function danmaku(args) {
+  var rawTitle = String((args && (args.title || args.name || args.keyword)) || '').trim();
+  var episodeIndex = parseInt((args && args.episodeIndex) || 0, 10);
+  if (isNaN(episodeIndex) || episodeIndex < 0) episodeIndex = 0;
+  var cap = parseInt((args && args.limit) || DANMAKU_CAP, 10);
+  if (isNaN(cap) || cap <= 0) cap = DANMAKU_CAP;
+  var presetId = String((args && (args.animeId || args.id)) || '');
+  if (rawTitle.length === 0 && presetId.length === 0) return { ok: false, error: '缺少剧名' };
+
+  var cacheKey = rawTitle + '#' + episodeIndex + '#' + cap + '#' + presetId;
+  if (STATE.danmakuCache && STATE.danmakuCache[cacheKey]) {
+    var hit = STATE.danmakuCache[cacheKey];
+    hit.cached = true;
+    return hit;
+  }
+
+  try {
+    var dm = await ensureDanmuApi();
+    var keyword = danmakuKeyword(rawTitle) || rawTitle;
+    var animeId = presetId;
+    var animeName = keyword;
+    var animeSource = '';
+
+    if (animeId.length === 0) {
+      var searched = await dm.search(keyword);
+      var flat = flattenDanmakuSearch(searched && searched.result ? searched.result : searched);
+      if (flat.length === 0) return { ok: true, count: 0, total: 0, inline: '', title: keyword, reason: '没搜到这部剧' };
+      var best = null;
+      var bestScore = -1;
+      for (var i = 0; i < flat.length; i++) {
+        var sc = danmakuScore(flat[i], keyword);
+        if (sc > bestScore) { bestScore = sc; best = flat[i]; }
+      }
+      if (!best) return { ok: true, count: 0, total: 0, inline: '', title: keyword, reason: '没匹配到剧集' };
+      animeId = danmakuAnimeId(best);
+      animeName = danmakuKeyword(danmakuAnimeName(best)) || keyword;
+      animeSource = String(best.source || '');
+    }
+
+    var episodes = [];
+    try { episodes = await dm.getEpisodes(animeName); } catch (e) { episodes = []; }
+    if (!episodes || episodes.length === 0) {
+      return { ok: true, count: 0, total: 0, inline: '', title: animeName, reason: '这部剧没有可用的剧集' };
+    }
+    var ep = pickDanmakuEpisode(episodes, episodeIndex);
+    var epId = String((ep && (ep.Key || ep.Id)) || '');
+    if (epId.length === 0) return { ok: true, count: 0, total: 0, inline: '', title: animeName, reason: '剧集没有 id' };
+
+    var res = await dm.text('/api/v2/comment/' + encodeURIComponent(epId) + '?withRelated=true&chConvert=0');
+    var body = String((res && res.text) || '');
+    if (body.length === 0) return { ok: true, count: 0, total: 0, inline: '', title: animeName, reason: '弹幕库返回空' };
+
+    var packed = compactDanmaku(body, cap);
+    var out = {
+      ok: true,
+      count: packed.count,
+      total: packed.total,
+      inline: packed.inline,
+      title: animeName,
+      source: animeSource,
+      episodeId: epId,
+      episodeName: String((ep && ep.Name) || ''),
+      episodeIndex: episodeIndex
+    };
+    if (!STATE.danmakuCache) STATE.danmakuCache = {};
+    STATE.danmakuCache[cacheKey] = out;
+    host.log('cat-host: 弹幕 ' + animeName + ' 第' + (episodeIndex + 1) + '集 ' + packed.count + '/' + packed.total + ' 条，' + packed.inline.length + ' 字节');
+    return out;
+  } catch (err) {
+    return { ok: false, count: 0, total: 0, inline: '', title: keyword, error: String((err && err.message) || err) };
+  }
+}
+
 /* 宿主预热时会调这个入口：boot 订阅并把站点清单写进 data/sources.json */
 async function sources() {
   var all = await allSites();
@@ -556,5 +822,7 @@ globalThis.__plugin = {
   category: category,
   search: search,
   detail: detail,
-  play: play
+  play: play,
+  danmaku: danmaku,
+  danmakuSearch: danmakuSearch
 };
