@@ -14,7 +14,9 @@ var STATE = {
   bundleBytes: 0,
   bundleMd5: '',
   fromCache: false,
-  danmakuCache: {}
+  danmakuCache: {},
+  respStore: {},
+  respSeq: 0
 };
 
 /* 网盘登录不再由插件管理：用回订阅源自带的「配置中心」等站点完成网盘登录 */
@@ -162,12 +164,16 @@ function collectSites() {
   return sites;
 }
 
-async function waitSpiders(maxTurns) {
-  var turns = maxTurns || 400;
-  for (var i = 0; i < turns; i++) {
+async function waitSpiders(maxMs) {
+  // 网络请求已经异步化：站点注册发生在请求回调里，必须按「真实时间」轮询，
+  // 不能只跑微任务（那样几毫秒就空转完了，订阅还没启动完）
+  var limit = maxMs || 20000;
+  var t0 = Date.now();
+  while (Date.now() - t0 < limit) {
     var sites = collectSites();
     if (sites.length > 0) return sites;
-    await Promise.resolve();
+    // 让出一帧：引擎的 settle 循环每轮推进 1ms，PC 上靠定时器真等
+    await new Promise(function (res) { setTimeout(res, 15); });
   }
   return collectSites();
 }
@@ -196,25 +202,33 @@ async function bootBundle(code) {
   var shim = globalThis.__okboxCreateShim(host, __OKBOX_BUFFER.Buffer);
   shim.install(globalThis);
   (0, eval)(patched);
-  var sites = await waitSpiders(400);
+  var tWait = Date.now();
+  var sites = await waitSpiders(12000);
   if (sites.length === 0) {
-    sites = await waitSpiders(400);
+    sites = await waitSpiders(10000);
   }
   STATE.sites = sites;
   STATE.booted = sites.length > 0;
-  host.log('cat-host: 注入 ' + (STATE.patched ? '命中' : '未命中') + '，站点 ' + sites.length + ' 个，订阅 ' + STATE.bundleBytes + ' 字节');
-  if (sites.length > 0) writeSites(sites);
+  /* 订阅 bundle 是完整 fastify 应用：注入补丁把服务器实例留在 __okboxServer 上，
+     配置中心 H5（/website）和全部 REST API 都由它进程内提供 */
+  STATE.server = globalThis.__okboxServer || null;
+  host.log('cat-host: 注入 ' + (STATE.patched ? '命中' : '未命中') + '，站点 ' + sites.length + ' 个，订阅 ' + STATE.bundleBytes + ' 字节 等待 ' + (Date.now() - tWait) + 'ms');
+  if (sites.length > 0) {
+    writeSites(sites);
+    /* 网盘登录由订阅自带「配置中心」（源菜单）管理，插件不收集、不回写 */
+  }
   return sites;
 }
 
-/* 网盘登录不再由插件管理：用回订阅源自带的「配置中心」等站点完成网盘登录 */
+/* 网盘凭据不做插件侧适配：订阅 bundle 自带配置中心（credentials/config 落盘 wexfnwconfig.json），
+   用户在源菜单「配置中心」里填写，插件只负责把站点跑起来。订阅里没有的网盘自然也不会出现。 */
 
 async function ensureBooted() {
   readSettings();
   if (STATE.booted && STATE.sites.length > 0) return STATE.sites;
   var code = fetchBundle();
   var sites = await bootBundle(code);
-  if (sites.length === 0) throw new Error('订阅没有返回任何站点（注入' + (STATE.patched ? '命中' : '未命中') + '）');
+  if (sites.length === 0) throw new Error('订阅没有返回任何站点（注入' + (STATE.patched ? '命中' : '未命中') + ' fetch=' + JSON.stringify(globalThis.__okboxFetchStat || null) + '）');
   return sites;
 }
 
@@ -261,7 +275,7 @@ async function siteHome(key, all) {
   return { list: list, categories: cats };
 }
 
-async function pickSites() {
+async function pickSites(wantAll) {
   var all = await allSites();
   var wanted = setting('searchSites', '').trim();
   if (wanted.length > 0) {
@@ -270,6 +284,8 @@ async function pickSites() {
     for (var i = 0; i < all.length; i++) if (keys.indexOf(siteKey(all[i])) >= 0) picked.push(all[i]);
     if (picked.length > 0) return picked;
   }
+  /* 全站搜索：所有站点都参加，交给并发池控制节奏 */
+  if (wantAll) return all.slice(0);
   var limit = parseInt(setting('maxSites', '4'), 10);
   if (isNaN(limit) || limit <= 0) limit = 4;
   if (limit > all.length) limit = all.length;
@@ -421,32 +437,87 @@ async function search(args) {
       return { list: [], error: String(err0 && err0.message || err0) };
     }
   } else {
-    try { sites = await pickSites(); } catch (err) { return { list: [], error: String(err && err.message || err) }; }
+    try { sites = await pickSites(args && args.all === true); } catch (err) { return { list: [], error: String(err && err.message || err) }; }
   }
   var list = [];
   var failed = [];
   var skipped = [];
   var started = Date.now();
-  var budget = parseInt(setting('searchBudgetMs', '18000'), 10);
-  if (isNaN(budget) || budget <= 0) budget = 18000;
-  for (var i = 0; i < sites.length; i++) {
-    var site = sites[i];
-    if (Date.now() - started > budget) {
-      skipped.push(siteKey(site));
-      continue;
-    }
-    try {
-      var reply = await site.search({ body: { wd: keyword, pg: page }, wd: keyword, pg: page, page: page });
-      var items = (reply && reply.list) || [];
-      for (var j = 0; j < items.length; j++) list.push(toVod(site, items[j]));
-    } catch (err2) {
-      failed.push(siteKey(site));
+  /* 并发池：宿主异步 HTTP 之后，多个站点的请求可以同时在飞 */
+  var concurrency = parseInt(setting('searchConcurrency', '32'), 10);
+  if (isNaN(concurrency) || concurrency <= 0) concurrency = 16;
+  if (concurrency > sites.length) concurrency = sites.length;
+  var perSite = parseInt(setting('searchSiteTimeoutMs', '4000'), 10);
+  if (isNaN(perSite) || perSite <= 0) perSite = 6000;
+  var budget = parseInt(setting('searchBudgetMs', '40000'), 10);
+  if (isNaN(budget) || budget <= 0) budget = 40000;
+
+  /* 单站超时：慢站不再拖住整轮，到点就当作失败跳过 */
+  function withTimeout(promise, ms) {
+    return new Promise(function (resolve, reject) {
+      var done = false;
+      var timer = setTimeout(function () {
+        if (done) return;
+        done = true;
+        reject(new Error('site timeout'));
+      }, ms);
+      promise.then(function (value) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(value);
+      }, function (err) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+  }
+
+  var cursor = 0;
+  /* 引擎的 setTimeout 不会按点触发，把单站超时下发给宿主网络层，
+     这样慢站 8 秒就被切断，而不是等它自己慢慢返回 */
+  var prevHttpTimeout = globalThis.__okboxHttpTimeoutMs;
+  globalThis.__okboxHttpTimeoutMs = perSite;
+  async function worker() {
+    for (;;) {
+      var i = cursor++;
+      if (i >= sites.length) return;
+      var site = sites[i];
+      /* 预算硬截断：剩余时间不足时不再发起新站点，避免长尾把整轮拖住 */
+      var left = budget - (Date.now() - started);
+      if (left <= 0) {
+        skipped.push(siteKey(site));
+        continue;
+      }
+      try {
+        var reply = await withTimeout(site.search({ body: { wd: keyword, pg: page }, wd: keyword, pg: page, page: page }), Math.min(perSite, left));
+        var items = (reply && reply.list) || [];
+        for (var j = 0; j < items.length; j++) list.push(toVod(site, items[j]));
+      } catch (err2) {
+        failed.push(siteKey(site));
+      }
     }
   }
+  var workers = [];
+  for (var w = 0; w < concurrency; w++) workers.push(worker());
+  await Promise.all(workers);
+  if (prevHttpTimeout === undefined) { try { delete globalThis.__okboxHttpTimeoutMs; } catch (e) {} }
+  else { globalThis.__okboxHttpTimeoutMs = prevHttpTimeout; }
+  host.log('cat-host: 搜索 ' + keyword + ' 站点 ' + sites.length + ' 并发 ' + concurrency + ' 耗时 ' + (Date.now() - started) + 'ms 结果 ' + list.length + ' 失败 ' + failed.length + ' 跳过 ' + skipped.length);
+  /* 收尾令牌：让仍在轮询的站点请求立刻放弃。
+     引擎会把一次调用里的异步链在同一段脚本里抽干，遗留轮询会把调用拖长几十秒 */
+  globalThis.__okboxAbortToken = (globalThis.__okboxAbortToken || 0) + 1;
+  /* 封口：本轮搜索不再接受任何新请求，避免遗留任务继续续命（下一次调用开头会重置） */
+  globalThis.__okboxSealed = 1;
+  /* 丢掉残留定时器：否则引擎/泵会为了一个没人等的超时定时器自旋到它到期 */
+  try { if (globalThis.__okboxDropTimers) globalThis.__okboxDropTimers(); } catch (eDrop) {}
   var notes = [];
   if (failed.length > 0) notes.push('失败:' + failed.slice(0, 6).join(','));
   if (skipped.length > 0) notes.push('超时跳过:' + skipped.slice(0, 6).join(','));
-  return { list: list, error: notes.length > 0 ? notes.join('；') : undefined };
+  // 注意：失败站点只是备注，不能放进 error —— App 把 error 当整批失败处理，会丢掉已经搜到的结果
+  return { list: list, notes: notes.length > 0 ? notes.join('；') : undefined };
 }
 
 async function findSite(key) {
@@ -515,9 +586,64 @@ function unwrapPanUrl(url, headers) {
   return { url: url, headers: h };
 }
 
+/* ---------- 直链预检 ----------
+ * 站点解析器有时会返回防盗链 HTML 页或已失效的跳转地址，播放器拉流时表现为「取流中断」，
+ * App 只能等超时才切下一线路。这里在返回给 App 之前先拉一次内容校验：
+ * - m3u8 类地址必须以 #EXTM3U 开头；带媒体后缀的（mp4/ts 等）不校验直接放行
+ * - 判定结果缓存 60 秒，重复线路（同一个 URL）第二次直接秒失败，省一次超时
+ */
+var STREAM_VERDICT_TTL = 60000;
+
+function streamVerdictKey(url, headers) {
+  var ua = '';
+  try { ua = String((headers && headers['User-Agent']) || (headers && headers['user-agent']) || ''); } catch (eH) {}
+  return url + '|' + ua;
+}
+
+function cachedStreamVerdict(key) {
+  try {
+    var cache = globalThis.__okboxStreamVerdicts;
+    if (!cache) return undefined;
+    var hit = cache[key];
+    if (!hit || (Date.now() - hit.ts) > STREAM_VERDICT_TTL) return undefined;
+    return hit.ok;
+  } catch (eC) { return undefined; }
+}
+
+function cacheStreamVerdict(key, ok) {
+  try {
+    if (!globalThis.__okboxStreamVerdicts) globalThis.__okboxStreamVerdicts = {};
+    globalThis.__okboxStreamVerdicts[key] = { ok: ok, ts: Date.now() };
+  } catch (eS) {}
+}
+
+async function validateStreamReply(reply) {
+  var url = String((reply && reply.url) || '');
+  var headers = (reply && reply.headers) || {};
+  if (!/^https?:\/\//i.test(url)) return reply;
+  /* 纯媒体直链没有「列表」可读，交给播放器自己处理 */
+  if (/\.(mp4|mkv|flv|ts|mp3|m4a|mpd|mp3)(\?|$)/i.test(url)) return reply;
+  var key = streamVerdictKey(url, headers);
+  var cached = cachedStreamVerdict(key);
+  if (cached === true) return reply;
+  if (cached === false) return { url: '', error: '直链预检失败（缓存）：该地址不是有效播放列表' };
+  try {
+    var res = await fetch(url, { headers: headers });
+    var text = await res.text();
+    var ok = text.indexOf('#EXTM3U') === 0 || text.indexOf('#EXT-X') === 0;
+    cacheStreamVerdict(key, ok);
+    if (ok) return reply;
+    host.log('cat-host: 直链预检失败 ' + url.slice(0, 80) + ' 内容 ' + text.slice(0, 40).replace(/\s+/g, ' '));
+    return { url: '', error: '直链已失效（返回的不是播放列表）' };
+  } catch (eV) {
+    /* 网络层失败不缓存：可能只是抖动，交给播放器重试 */
+    return { url: '', error: '直链预检请求失败：' + String(eV && eV.message || eV) };
+  }
+}
+
 async function play(args) {
   var raw = String((args && (args.id || args.url || args.playUrl)) || '');
-  if (/^https?:\/\//i.test(raw)) return unwrapPanUrl(raw, {});
+  if (/^https?:\/\//i.test(raw)) return validateStreamReply(await unwrapPanUrl(raw, {}));
   var parts = raw.split('@@@');
   if (parts.length < 5) return { url: '', error: '播放地址格式不对' };
   var key = parts[0];
@@ -527,7 +653,7 @@ async function play(args) {
   var epUrl = parts.slice(4).join('@@@');
   /* 有些站点在剧集里直接给的是 http 直链，不需要再走站点自己的解析器 */
   if (/^https?:\/\//i.test(epUrl) && /\.(m3u8|mp4|mkv|flv|ts|mp3|m4a)(\?|$)/i.test(epUrl)) {
-    return unwrapPanUrl(epUrl, {});
+    return validateStreamReply(await unwrapPanUrl(epUrl, {}));
   }
   var site = await findSite(key);
   if (!site) return { url: '', error: '没有这个站点：' + key };
@@ -535,7 +661,7 @@ async function play(args) {
     var reply = await site.play({ body: { id: epUrl, flag: flag, ep: epUrl }, id: epUrl, flag: flag, ep: epUrl });
     var url = String((reply && reply.url) || '');
     if (url.length === 0) return { url: '', error: '解析没拿到地址（可能是网盘资源，需要网盘登录）' };
-    return unwrapPanUrl(url, (reply && reply.header) || {});
+    return validateStreamReply(await unwrapPanUrl(url, (reply && reply.header) || {}));
   } catch (err) {
     return { url: '', error: String(err && err.message || err) };
   }
@@ -824,5 +950,181 @@ globalThis.__plugin = {
   detail: detail,
   play: play,
   danmaku: danmaku,
-  danmakuSearch: danmakuSearch
+  danmakuSearch: danmakuSearch,
+  configCards: configCards,
+  websiteRequest: websiteRequest,
+  websiteRequestChunk: websiteRequestChunk,
+  diagConfig: diagConfig
 };
+
+/* ---------- 配置中心（订阅自带 H5，经 fastify inject 进程内代理） ---------- */
+
+/* 卡片展示顺序与中文名：providers 里的 key -> 卡片标题 */
+var PROVIDER_ORDER = ['quark', 'uc', 'baidu', 'pan115', 'pan123', 'pan123ziyuan', 'pan189', 'new139', 'thunder', 'woniu4k', 'guangya', 'guangyazhenying', 'bili', 'emby'];
+var PROVIDER_NAMES = {
+  quark: '夸克网盘', uc: 'UC网盘', baidu: '百度网盘', pan115: '115网盘',
+  pan123: '123云盘', pan123ziyuan: '123资源', pan189: '天翼云盘', new139: '移动云盘',
+  thunder: '迅雷云盘', woniu4k: '蜗牛网盘', guangya: '光大雅阅', guangyazhenying: '光影神鹰',
+  bili: '哔哩哔哩', emby: 'Emby'
+};
+
+function configServer() {
+  var server = globalThis.__okboxServer;
+  if (!server || typeof server.inject !== 'function' && typeof server.__okboxDispatch !== 'function') {
+    throw new Error('配置中心服务未就绪：订阅注入未命中（fastify 服务器不可用）');
+  }
+  return server;
+}
+
+/* 进程内请求派发：优先 shim 的轻量 dispatch（伪造 req/res 直接进 fastify 路由），
+   inject 在 JSVM 里依赖真实 node 流不可用，这里作为兜底保留 */
+function serverRequest(server, method, url, headers, payload) {
+  /* fastify app.server 才是 shim 的 fakeServer（__okboxDispatch 在它上面）；
+     inject 在 JSVM 里依赖真实 node 流不可用，仅作兜底 */
+  var raw = server && server.server && typeof server.server.__okboxDispatch === 'function' ? server.server : server;
+  if (typeof raw.__okboxDispatch === 'function') {
+    return raw.__okboxDispatch({ method: method, url: url, headers: headers, payload: payload });
+  }
+  return server.inject({ method: method, url: url, headers: headers, payload: payload });
+}
+
+/* 诊断：逐步试 fastify 路由，把失败堆栈带回宿主日志 */
+async function diagConfig() {
+  var server = configServer();
+  var out = { hasInject: typeof server.inject === 'function', hasDispatch: typeof server.__okboxDispatch === 'function' };
+  var probes = [
+    { name: 'health', method: 'GET', url: '/health' },
+    { name: 'check', method: 'GET', url: '/check' },
+    { name: 'website', method: 'GET', url: '/website' },
+    { name: 'status', method: 'GET', url: '/website/api/status' }
+  ];
+  out.probes = [];
+  for (var i = 0; i < probes.length; i++) {
+    var p = probes[i];
+    try {
+      var r = await serverRequest(server, p.method, p.url, {}, '');
+      out.probes.push({ name: p.name, status: r.statusCode, len: (r.rawPayload || '').length });
+    } catch (err) {
+      out.probes.push({ name: p.name, error: String(err && err.message || err), stack: String(err && err.stack || '').slice(0, 600) });
+    }
+  }
+  host.log('cat-host: diagConfig ' + JSON.stringify(out).slice(0, 1200));
+  return out;
+}
+
+/* 卡片清单：登录状态来自订阅自己的 /website/api/status（login/configured/state/label） */
+async function serverRequestRetry(server, method, url, headers, payload) {
+  /* boot 刚完成的瞬间 fastify 路由可能尚未注册完（命中 404 链抛 TypeError），
+     这里带间隔重试，等路由就绪 */
+  var lastErr = null;
+  for (var attempt = 0; attempt < 10; attempt++) {
+    if (attempt > 0) await new Promise(function (r) { setTimeout(r, 300); });
+    try {
+      return await serverRequest(server, method, url, headers, payload);
+    } catch (e) {
+      lastErr = e;
+      var msg = String(e && e.message || e);
+      /* 404 链的路由竞态表现为 length TypeError；其余错误不重试直接抛 */
+      if (msg.indexOf('length') < 0) throw e;
+    }
+  }
+  throw lastErr;
+}
+
+async function configCards() {
+  await allSites(); /* 冷启动先 boot 订阅，__okboxServer 是 boot 时注入的 */
+  var server = configServer();
+  var reply;
+  try {
+    reply = await serverRequestRetry(server, 'GET', '/website/api/status', {}, '');
+  } catch (e) {
+    /* 把堆栈直接透给 App 日志，方便真机定位（PC 复现不了的 JSVM 差异） */
+    throw new Error('卡片请求异常: ' + String(e && e.stack ? e.stack : e).slice(0, 500));
+  }
+  if (reply.statusCode !== 200) throw new Error('配置中心状态接口 HTTP ' + reply.statusCode);
+  var payload = {};
+  try { payload = JSON.parse(reply.payload) || {}; } catch (e) { throw new Error('配置中心状态解析失败'); }
+  var providers = (payload.data && payload.data.providers) || {};
+  var cards = [];
+  for (var i = 0; i < PROVIDER_ORDER.length; i++) {
+    var key = PROVIDER_ORDER[i];
+    var p = providers[key];
+    if (!p) continue;
+    cards.push({
+      key: key,
+      name: PROVIDER_NAMES[key] || key,
+      login: p.login === true,
+      configured: p.configured === true,
+      state: String(p.state || ''),
+      label: String(p.label || '')
+    });
+  }
+  host.log('cat-host: 配置中心卡片 ' + cards.length + ' 个');
+  return { ok: true, cards: cards, webUrl: 'http://127.0.0.1:9988/website' };
+}
+
+/* 本地 HTTP 转发入口：App 的 127.0.0.1:9988 服务器把 /website 请求原样转进来，
+   用 fastify inject 在进程内跑完整个 H5 + REST API，再把响应交回给 WebView */
+async function websiteRequest(args) {
+  var a = args || {};
+  await allSites(); /* 冷启动先 boot 订阅，__okboxServer 是 boot 时注入的 */
+  var server = configServer();
+  var method = String(a.method || 'GET').toUpperCase();
+  var url = String(a.url || '/');
+  if (url.charAt(0) !== '/') url = '/' + url;
+  /* Connection/Content-Length 由派发层自己管；Accept-Encoding 压过，
+     避免订阅返回 gzip 让转发层解不出文本。Host 保留：H5 用它拼绝对地址。 */
+  var headers = {};
+  var hs = a.headers || {};
+  for (var k in hs) {
+    var lk = String(k).toLowerCase();
+    if (lk === 'connection' || lk === 'content-length' || lk === 'accept-encoding') continue;
+    headers[k] = String(hs[k]);
+  }
+  var payload = '';
+  if (a.bodyB64 && String(a.bodyB64).length > 0) {
+    payload = __OKBOX_BUFFER.Buffer.from(String(a.bodyB64), 'base64');
+  } else if (a.body && String(a.body).length > 0) {
+    payload = String(a.body);
+  }
+  var reply;
+  try {
+    reply = await serverRequestRetry(server, method, url, headers, payload);
+  } catch (e) {
+    /* 堆栈直接透给 App 日志，真机定位 JSVM 差异 */
+    throw new Error('转发请求异常: ' + String(e && e.stack ? e.stack : e).slice(0, 500));
+  }
+  var outHeaders = {};
+  try {
+    var rh = reply.headers || {};
+    for (var hk in rh) outHeaders[hk] = String(rh[hk]);
+  } catch (e) {}
+  /* 真机引擎对超大返回串封送会挂死/截断（97KB b64 复现，小包正常）。
+     响应体改成寄存 + 分块拉取：这里只返回小元数据和引用号。 */
+  var bodyBuf = null;
+  try { bodyBuf = __OKBOX_BUFFER.Buffer.from(reply.rawPayload || reply.payload || ''); } catch (e) {}
+  var ref = '';
+  if (bodyBuf && bodyBuf.length > 0) {
+    ref = 'r' + Date.now().toString(36) + (STATE.respSeq = (STATE.respSeq || 0) + 1);
+    STATE.respStore[ref] = bodyBuf;
+    /* 只保留最近 8 个响应，防内存涨 */
+    var refs = Object.keys(STATE.respStore);
+    while (refs.length > 8) { delete STATE.respStore[refs.shift()]; refs = Object.keys(STATE.respStore); }
+  }
+  host.log('cat-host: website ' + method + ' ' + url + ' -> ' + reply.statusCode + ' ' + (bodyBuf ? bodyBuf.length : 0) + 'B ref=' + ref);
+  return { status: reply.statusCode, headers: outHeaders, bodyRef: ref, bodyLen: bodyBuf ? bodyBuf.length : 0 };
+}
+
+/* 分块拉取响应体：App 按 offset/size 取 base64 切片，绕开大结果封送 */
+async function websiteRequestChunk(args) {
+  var a = args || {};
+  var ref = String(a.ref || '');
+  var buf = STATE.respStore ? STATE.respStore[ref] : null;
+  if (!buf) return { ok: false, error: '响应体不存在或已过期 ref=' + ref };
+  var offset = Number(a.offset) || 0;
+  var size = Number(a.size) || 8192;
+  if (offset < 0) offset = 0;
+  if (offset >= buf.length) return { ok: true, b64: '', done: true };
+  var slice = buf.slice(offset, Math.min(offset + size, buf.length));
+  return { ok: true, b64: slice.toString('base64'), done: offset + slice.length >= buf.length };
+}
