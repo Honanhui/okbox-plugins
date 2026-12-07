@@ -331,6 +331,8 @@ async function init() {
 }
 
 async function home(args) {
+  globalThis.__okboxSealed = 0;
+  globalThis.__okboxAbortToken = (globalThis.__okboxAbortToken || 0) + 1;
   var want = String((args && args.site) || '');
   var all = await allSites();
   if (want.length > 0) return await siteHome(want, all);
@@ -397,6 +399,8 @@ async function home(args) {
 }
 
 async function category(args) {
+  globalThis.__okboxSealed = 0;
+  globalThis.__okboxAbortToken = (globalThis.__okboxAbortToken || 0) + 1;
   var a = args || {};
   var want = String(a.site || '');
   if (want.length === 0) return await home({});
@@ -420,6 +424,10 @@ async function category(args) {
 }
 
 async function search(args) {
+  /* 新调用开头重置上一轮的收尾封印：不重置的话 hostFetchAsync/fetch 全部被拒，
+     第二次全站搜索就会所有站点失败、返回 0 结果 */
+  globalThis.__okboxSealed = 0;
+  globalThis.__okboxAbortToken = (globalThis.__okboxAbortToken || 0) + 1;
   var keyword = String((args && (args.keyword || args.wd)) || '').trim();
   var page = parseInt(String((args && args.page) || '1'), 10);
   if (isNaN(page) || page <= 0) page = 1;
@@ -527,6 +535,8 @@ async function findSite(key) {
 }
 
 async function detail(args) {
+  globalThis.__okboxSealed = 0;
+  globalThis.__okboxAbortToken = (globalThis.__okboxAbortToken || 0) + 1;
   var raw = String((args && args.id) || '');
   var cut = raw.indexOf('|');
   if (cut < 0) return { item: null, groups: [], error: '缺少站点信息' };
@@ -642,6 +652,8 @@ async function validateStreamReply(reply) {
 }
 
 async function play(args) {
+  globalThis.__okboxSealed = 0;
+  globalThis.__okboxAbortToken = (globalThis.__okboxAbortToken || 0) + 1;
   var raw = String((args && (args.id || args.url || args.playUrl)) || '');
   if (/^https?:\/\//i.test(raw)) return validateStreamReply(await unwrapPanUrl(raw, {}));
   var parts = raw.split('@@@');
